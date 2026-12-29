@@ -1,0 +1,56 @@
+<img src="docs/assets/hero.webp" width="100%" alt="RustMess, messenger for windows, written in rust and drawn on the gpu">
+
+RustMess is a small Messenger client for windows. the interface is native and drawn with [GPUI](https://www.gpui.rs), the library behind the Zed editor, so there is no electron and no web page behind the window. it talks straight to Facebook, without any server in between.
+
+<p align="center"><img src="docs/assets/encrypted.webp" width="59%" alt="an encrypted chat waiting for the Messenger PIN"><img src="docs/assets/light.webp" width="41%" alt="native: a 20 MB exe, 80 MB of memory, about 1% of one core when idle"></p>
+
+the numbers come from a release build with a small invented inbox and one chat open. photos add to the memory.
+
+### what it does
+
+- **all your chats** in one list, with search, unread dots and pictures. new messages arrive over one open connection, without polling.
+- **encrypted chats** open after you enter your Messenger PIN. history, photos, reactions, edits and replies are decrypted on your computer.
+- **writing** in normal chats, and text in encrypted one-to-one chats.
+- **your session stays with you.** you sign in on Facebook's own page, RustMess never sees your password or PIN, and everything it keeps stays on your computer, behind Windows Credential Manager.
+
+### what it doesn't do yet
+
+- encrypted groups
+- sending photos and files
+- videos, voice messages and files from encrypted chats, you only see that they are there
+- read receipts in encrypted chats
+
+### before you use it
+
+this is not an official app and it has nothing to do with Meta. Facebook doesn't allow clients like this one, so it can ask you to verify your account or block it. to write in encrypted chats RustMess has to join your account as a new device, and the people you write to may see a notice about it. it only does that after you click "Turn on writing". if Facebook asks for a security check, RustMess disconnects and waits for you.
+
+### download
+
+take `rustmess.exe` from [releases](https://github.com/matimh/rustmess/releases) and run it. it needs 64-bit windows 10 or 11 with [WebView2](https://developer.microsoft.com/microsoft-edge/webview2/), which most computers already have, only for the sign-in and PIN windows. the file isn't signed, so windows may warn you the first time.
+
+### build it yourself
+
+you need [rust](https://rustup.rs), the visual studio c++ build tools and cmake.
+
+```powershell
+cargo run --release
+```
+
+`cargo test` runs without a Facebook account and never connects to it.
+
+the protocol is written down in [docs/protocol.md](docs/protocol.md).
+
+### releases
+
+set the version in `Cargo.toml`, commit, then push a tag with the same number. github actions runs the tests, builds the exe and publishes it with a checksum.
+
+```powershell
+git tag v0.1.1
+git push origin main v0.1.1
+```
+
+50% me, 50% claude :3
+
+### contact
+
+<a href="https://matimh.eu/contact"><img src="docs/assets/contact.webp" width="100%" alt="have a plan? write to hello@matimh.fun"></a>

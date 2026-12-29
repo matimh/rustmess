@@ -1,0 +1,1091 @@
+use std::{
+    collections::HashMap,
+    ops::Range,
+    sync::{Arc, mpsc},
+    time::Duration,
+};
+
+use chrono::{DateTime, Local, Utc};
+use futures::StreamExt;
+use gpui_kit::{
+    assets::IconName,
+    component::{
+        ActiveTheme, Disableable, Icon, Sizable, TitleBar,
+        avatar::Avatar,
+        button::{Button, ButtonVariants},
+        input::{Input, InputEvent, InputState, Textarea, TextareaState},
+        menu::{ContextMenuExt, PopupMenuItem},
+        scroll::ScrollableElement,
+    },
+    prelude::FluentBuilder,
+    *,
+};
+use ureq::Agent;
+
+use crate::{
+    backup::{Backup, Keys},
+    e2ee::{self, Device, Login, Outgoing},
+    messenger::{self, Command, Connection, Event, Tokens},
+    session::{self, Session},
+    store::{Attachment, Chat, Delivery, Kind, Message, Store},
+    sync,
+};
+
+const CREDENTIALS: &str = "https://www.facebook.com";
+const CHAT_KEYS: &str = "https://www.facebook.com/messages/e2ee";
+const DEVICE_KEY: &str = "https://www.facebook.com/messages/device";
+const CHAT_ROW: Pixels = px(64.);
+const IMAGE_MAX: f32 = 320.;
+const FIRST_SCREEN: usize = 20;
+const OWN_BUBBLE: u32 = 0x0866ff;
+
+struct Thread {
+    messages: Vec<Message>,
+    list: ListState,
+    loading: bool,
+    draft: SharedString,
+    synced_ms: i64,
+}
+
+impl Thread {
+    fn set_messages(&mut self, new: Vec<Message>) {
+        let (range, count) = sync::splice_range(&self.messages, &new);
+        self.list.splice(range.clone(), count);
+        let next = range.start + count;
+        if next < new.len() {
+            self.list.remeasure_items(next..next + 1);
+        }
+        self.messages = new;
+    }
+}
+
+pub struct RustMess {
+    agent: Agent,
+    store: Store,
+    connection: Option<Connection>,
+    session: Option<Session>,
+    tokens: Option<Tokens>,
+    login: Option<Login>,
+    outbox: Option<mpsc::Sender<Outgoing>>,
+    keys: Option<Keys>,
+    backup: Option<Arc<Backup>>,
+    stale_keys: bool,
+    busy: bool,
+    error: Option<SharedString>,
+    offline: Option<SharedString>,
+
+    chats: Vec<Chat>,
+    visible: Vec<usize>,
+    chat_scroll: UniformListScrollHandle,
+    threads: HashMap<i64, Thread>,
+    selected: Option<i64>,
+
+    search: Entity<InputState>,
+    composer: Entity<TextareaState>,
+    events: Task<()>,
+    outbox_events: Task<()>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl RustMess {
+    pub fn new(agent: Agent, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search chats"));
+        let composer = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 8)
+                .submit_on_enter(true)
+                .placeholder("Write a message")
+        });
+        let subscriptions = vec![
+            cx.subscribe_in(&search, window, |this, _, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.refilter(cx);
+                    cx.notify();
+                }
+            }),
+            cx.subscribe_in(&composer, window, |this, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
+                    this.send(window, cx);
+                }
+            }),
+            cx.observe_window_activation(window, |this, window, cx| this.mark_read(window, cx)),
+        ];
+
+        let saved = cx.read_credentials(CREDENTIALS);
+        let saved_keys = cx.read_credentials(CHAT_KEYS);
+        cx.spawn_in(window, async move |this, cx| {
+            let session = saved
+                .await
+                .ok()
+                .flatten()
+                .and_then(|(_, json)| serde_json::from_slice::<Session>(&json).ok());
+            let keys = saved_keys
+                .await
+                .ok()
+                .flatten()
+                .and_then(|(_, json)| serde_json::from_slice::<Keys>(&json).ok());
+            this.update_in(cx, |this, window, cx| {
+                this.busy = false;
+                this.keys = keys;
+                if let Some(session) = session {
+                    this.start(session, window, cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+
+        Self {
+            agent,
+            store: Store::default(),
+            connection: None,
+            session: None,
+            tokens: None,
+            login: None,
+            outbox: None,
+            keys: None,
+            backup: None,
+            stale_keys: false,
+            busy: true,
+            error: None,
+            offline: None,
+            chats: Vec::new(),
+            visible: Vec::new(),
+            chat_scroll: UniformListScrollHandle::new(),
+            threads: HashMap::new(),
+            selected: None,
+            search,
+            composer,
+            events: Task::ready(()),
+            outbox_events: Task::ready(()),
+            _subscriptions: subscriptions,
+        }
+    }
+
+    fn sign_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.busy = true;
+        self.error = None;
+        cx.notify();
+        let login = cx.background_spawn(async { session::login() });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = login.await;
+            this.update_in(cx, |this, window, cx| {
+                this.busy = false;
+                match result {
+                    Ok(Some(session)) => {
+                        this.save(CREDENTIALS, &session, cx);
+                        this.start(session, window, cx);
+                    }
+                    Ok(None) => {}
+                    Err(error) => this.error = Some(error.to_string().into()),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn unlock(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else { return };
+        self.busy = true;
+        self.error = None;
+        cx.notify();
+        let unlock = cx.background_spawn(async move { session::unlock(&session) });
+        cx.spawn(async move |this, cx| {
+            let result = unlock.await;
+            this.update(cx, |this, cx| {
+                this.busy = false;
+                match result {
+                    Ok(Some(keys)) => {
+                        this.save(CHAT_KEYS, &keys, cx);
+                        this.keys = Some(keys);
+                        this.stale_keys = false;
+                        this.threads.values_mut().for_each(|thread| thread.synced_ms = 0);
+                        this.open_backup();
+                        this.refresh(cx);
+                    }
+                    Ok(None) => {}
+                    Err(error) => this.error = Some(error.to_string().into()),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn open_backup(&mut self) {
+        self.backup = None;
+        if let (Some(session), Some(tokens), Some(keys)) = (&self.session, &self.tokens, &self.keys)
+            && keys.user == self.store.me().to_string()
+        {
+            let agent = self.agent.clone();
+            let backup = Backup::new(agent, session.clone(), keys.clone(), tokens.clone());
+            self.backup = Some(Arc::new(backup));
+        }
+    }
+
+    fn open_outbox(&mut self, register: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(session), Some(login)) = (self.session.clone(), self.login.clone()) else {
+            return;
+        };
+        if self.outbox.is_some() || self.busy {
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        cx.notify();
+        let agent = self.agent.clone();
+        let saved = cx.read_credentials(DEVICE_KEY);
+        self.outbox_events = cx.spawn_in(window, async move |this, cx| {
+            let opened: anyhow::Result<Option<Device>> = async {
+                let key: [u8; 32] = match saved.await? {
+                    Some((_, key)) => key.as_slice().try_into()?,
+                    None if register => {
+                        let key: [u8; 32] = rand::random();
+                        cx.update(|_, cx| cx.write_credentials(DEVICE_KEY, "RustMess", &key))?
+                            .await?;
+                        key
+                    }
+                    None => return Ok(None),
+                };
+                let open = cx.background_spawn(async move {
+                    let mut device = Device::open(key, login.user)?;
+                    if register && !device.registered() {
+                        device.register(&agent, &session, &login)?;
+                    }
+                    Ok(Some(device).filter(Device::registered))
+                });
+                open.await
+            }
+            .await;
+            let events = this.update(cx, |this, cx| {
+                this.busy = false;
+                cx.notify();
+                match opened {
+                    Ok(device) => device.map(|device| {
+                        let (outbox, events) = e2ee::start(device);
+                        this.outbox = Some(outbox);
+                        events
+                    }),
+                    Err(error) => {
+                        this.error = Some(format!("{error:#}").into());
+                        None
+                    }
+                }
+            });
+            let Ok(Some(mut events)) = events else { return };
+            while let Some(event) = events.next().await {
+                if this.update_in(cx, |this, window, cx| this.on_event(event, window, cx)).is_err()
+                {
+                    break;
+                }
+            }
+        });
+    }
+
+    fn save(&mut self, place: &str, secret: &impl serde::Serialize, cx: &mut Context<Self>) {
+        let Ok(json) = serde_json::to_vec(secret) else { return };
+        let saved = cx.write_credentials(place, "RustMess", &json);
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = saved.await {
+                this.update(cx, |this, cx| {
+                    this.error = Some(format!("Could not save to Credential Manager: {error}").into());
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    fn start(&mut self, session: Session, window: &mut Window, cx: &mut Context<Self>) {
+        self.session = Some(session.clone());
+        let mut connection = messenger::connect(self.agent.clone(), session);
+        let events = connection.events.take();
+        self.connection = Some(connection);
+        self.events = cx.spawn_in(window, async move |this, cx| {
+            let Some(mut events) = events else { return };
+            while let Some(event) = events.next().await {
+                if this.update_in(cx, |this, window, cx| this.on_event(event, window, cx)).is_err()
+                {
+                    break;
+                }
+            }
+        });
+    }
+
+    fn sign_out(&mut self, reason: Option<String>, cx: &mut Context<Self>) {
+        self.connection = None;
+        self.session = None;
+        self.tokens = None;
+        self.login = None;
+        self.outbox = None;
+        self.outbox_events = Task::ready(());
+        self.backup = None;
+        if reason.is_none() {
+            self.keys = None;
+            cx.delete_credentials(CHAT_KEYS).detach_and_log_err(cx);
+        }
+        self.store = Store::default();
+        self.chats.clear();
+        self.visible.clear();
+        self.threads.clear();
+        self.selected = None;
+        self.offline = None;
+        self.error = reason.map(Into::into);
+        cx.delete_credentials(CREDENTIALS).detach_and_log_err(cx);
+        cx.notify();
+    }
+
+    fn on_event(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            Event::Ready { user, tokens, login } => {
+                if self.store.me() != user {
+                    self.store = Store::new(user);
+                }
+                self.tokens = Some(tokens);
+                self.login = Some(login);
+                self.open_backup();
+                self.open_outbox(false, window, cx);
+            }
+            Event::Calls(calls) => {
+                self.store.apply(&calls);
+                for call in calls.iter().filter(|call| call.name == "insertNewMessageRange") {
+                    if let Some(thread) = call.int(0).and_then(|id| self.threads.get_mut(&id)) {
+                        thread.loading = false;
+                    }
+                }
+                self.refresh(cx);
+                self.mark_read(window, cx);
+            }
+            Event::Online => self.offline = None,
+            Event::Offline(reason) => {
+                self.offline = Some(reason.into());
+                self.threads.values_mut().for_each(|thread| thread.loading = false);
+            }
+            Event::SignedOut(reason) => self.sign_out(Some(reason), cx),
+            Event::Sent(otid) => {
+                self.store.mark_sent(otid);
+                self.error = None;
+                self.refresh(cx);
+            }
+            Event::SendFailed { otid, message } => {
+                if let Some((thread, text)) = self.store.take_local(otid) {
+                    self.restore_draft(thread, &text, window, cx);
+                    self.error = Some(message.into());
+                }
+                self.refresh(cx);
+            }
+            Event::DeviceRemoved => self.outbox = None,
+        }
+        cx.notify();
+    }
+
+    fn command(&self, command: Command) {
+        if let Some(connection) = &self.connection {
+            connection.commands.send(command).ok();
+        }
+    }
+
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        let chats = self.store.chats();
+        if self.chats != chats {
+            self.chats = chats;
+            self.refilter(cx);
+        }
+        if let Some(id) = self.selected
+            && let Some(thread) = self.threads.get_mut(&id)
+        {
+            thread.set_messages(self.store.messages(id));
+        }
+        self.sync_encrypted(cx);
+        cx.notify();
+    }
+
+    fn refilter(&mut self, cx: &App) {
+        let query = self.search.read(cx).value().trim().to_lowercase();
+        self.visible = (0..self.chats.len())
+            .filter(|&ix| self.chats[ix].title.to_lowercase().contains(&query))
+            .collect();
+    }
+
+    fn selected_chat(&self) -> Option<&Chat> {
+        let id = self.selected?;
+        self.chats.iter().find(|chat| chat.id == id)
+    }
+
+    fn select(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected == Some(id) {
+            return;
+        }
+        let draft = self.composer.read(cx).value();
+        if let Some(thread) = self.selected.and_then(|id| self.threads.get_mut(&id)) {
+            thread.draft = draft;
+        }
+        let thread = self.threads.entry(id).or_insert_with(|| {
+            let list = ListState::new(0, ListAlignment::Bottom, px(600.));
+            let this = cx.weak_entity();
+            list.set_scroll_handler(move |event, _, cx| {
+                if event.visible_range.start < 8 {
+                    this.update(cx, |this, cx| this.load_older(id, cx)).ok();
+                }
+            });
+            Thread {
+                messages: Vec::new(),
+                list,
+                loading: false,
+                draft: SharedString::default(),
+                synced_ms: 0,
+            }
+        });
+        let draft = thread.draft.clone();
+        self.composer.update(cx, |composer, cx| {
+            composer.set_value(draft, window, cx);
+            composer.focus(window, cx);
+        });
+        self.selected = Some(id);
+        self.error = None;
+        self.refresh(cx);
+        if self.threads[&id].messages.len() < FIRST_SCREEN {
+            self.load_older(id, cx);
+        }
+        self.mark_read(window, cx);
+    }
+
+    fn mark_read(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(chat) = self.selected_chat() else { return };
+        if !chat.unread || !window.is_window_active() {
+            return;
+        }
+        let (thread, up_to_ms) = (chat.id, chat.active_ms);
+        if chat.encrypted {
+            if self.threads[&thread].messages.is_empty() {
+                return;
+            }
+        } else {
+            self.command(Command::MarkRead { thread, up_to_ms });
+        }
+        self.store.mark_read(thread);
+        self.refresh(cx);
+    }
+
+    fn sync_encrypted(&mut self, cx: &mut Context<Self>) {
+        let Some(chat) = self.selected_chat().filter(|chat| chat.encrypted) else { return };
+        let (id, active_ms) = (chat.id, chat.active_ms);
+        let Some(peer) = self.store.peer(id).filter(|_| self.backup.is_some()) else { return };
+        let Some(thread) = self.threads.get_mut(&id) else { return };
+        if thread.loading || thread.synced_ms >= active_ms {
+            return;
+        }
+        let delays: &'static [u64] = if thread.synced_ms == 0 { &[0] } else { &[2, 8] };
+        thread.synced_ms = active_ms;
+        thread.loading = true;
+        cx.spawn(async move |this, cx| {
+            for seconds in delays {
+                cx.background_executor().timer(Duration::from_secs(*seconds)).await;
+                let Ok(newest) = Self::load_backup(&this, id, peer, None, cx).await else { break };
+                if newest >= active_ms {
+                    break;
+                }
+            }
+            this.update(cx, |this, cx| {
+                if let Some(thread) = this.threads.get_mut(&id) {
+                    thread.loading = false;
+                }
+                this.refresh(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    async fn load_backup(
+        this: &WeakEntity<Self>,
+        id: i64,
+        peer: i64,
+        before_ms: Option<i64>,
+        cx: &mut AsyncApp,
+    ) -> anyhow::Result<i64> {
+        let backup = this.read_with(cx, |this, _| this.backup.clone())?;
+        let Some(backup) = backup else { anyhow::bail!("No keys") };
+        let latest = before_ms.is_none();
+        let before_ms = before_ms.unwrap_or_else(|| Utc::now().timestamp_millis());
+        let result = cx.background_spawn(async move { backup.fetch(peer, before_ms) }).await;
+        this.update(cx, |this, cx| match result {
+            Ok(page) => {
+                let times = page.messages.iter().map(|m| m.timestamp.timestamp_millis());
+                let newest = times.max().unwrap_or(0);
+                this.stale_keys |= page.missing_keys;
+                this.store.add_backup(id, page.messages, page.has_older, latest);
+                this.refresh(cx);
+                Ok(newest)
+            }
+            Err(error) => {
+                this.stale_keys = true;
+                this.error = Some(error.to_string().into());
+                cx.notify();
+                Err(error)
+            }
+        })?
+    }
+
+    fn load_older(&mut self, id: i64, cx: &mut Context<Self>) {
+        let Some((before_ms, before_id)) = self.store.oldest(id) else { return };
+        let Some(thread) = self.threads.get_mut(&id).filter(|thread| !thread.loading) else {
+            return;
+        };
+        if self.offline.is_some() {
+            return;
+        }
+        thread.loading = true;
+        if self.selected_chat().is_some_and(|chat| chat.id == id && chat.encrypted) {
+            let peer = self.store.peer(id);
+            cx.spawn(async move |this, cx| {
+                if let Some(peer) = peer {
+                    Self::load_backup(&this, id, peer, Some(before_ms), cx).await.ok();
+                }
+                this.update(cx, |this, cx| {
+                    if let Some(thread) = this.threads.get_mut(&id) {
+                        thread.loading = false;
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
+        self.command(Command::Older { thread: id, before_ms, before_id });
+        cx.notify();
+    }
+
+    fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.composer.read(cx).value();
+        let Some(chat) = self.selected_chat().filter(|chat| self.can_write(chat)) else { return };
+        let (thread, encrypted) = (chat.id, chat.encrypted);
+        if text.trim().is_empty() {
+            return;
+        }
+        let otid = messenger::new_id();
+        self.store.add_local(thread, otid, text.clone());
+        let text = text.to_string();
+        if !encrypted {
+            self.command(Command::Send { thread, otid, text });
+        } else if let (Some(outbox), Some(session), Some(login), Some(peer)) =
+            (&self.outbox, &self.session, &self.login, self.store.peer(thread))
+        {
+            let (session, login) = (session.clone(), login.clone());
+            outbox.send(Outgoing { session, login, peer, otid, text }).ok();
+        }
+        self.composer.update(cx, |composer, cx| composer.set_value("", window, cx));
+        self.refresh(cx);
+        self.threads[&thread].list.scroll_to_end();
+    }
+
+    fn can_write(&self, chat: &Chat) -> bool {
+        !chat.encrypted || self.outbox.is_some() && self.store.peer(chat.id).is_some()
+    }
+
+    fn restore_draft(&mut self, id: i64, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let join = |typed: &str| match typed {
+            "" => text.to_owned(),
+            typed => format!("{text}\n{typed}"),
+        };
+        if self.selected == Some(id) {
+            let restored = join(&self.composer.read(cx).value());
+            self.composer.update(cx, |composer, cx| composer.set_value(restored, window, cx));
+        } else if let Some(thread) = self.threads.get_mut(&id) {
+            thread.draft = join(&thread.draft).into();
+        }
+    }
+
+    fn render_sign_in(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("RustMess"))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("You sign in on Facebook's own page. The session stays on this computer."),
+            )
+            .children(self.error.clone().map(|e| error_text(e, cx)))
+            .child(
+                Button::new("sign-in")
+                    .primary()
+                    .label(if self.busy { "Waiting for sign-in…" } else { "Sign in with Facebook" })
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|this, _, window, cx| this.sign_in(window, cx))),
+            )
+    }
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> Div {
+        let rows = uniform_list(
+            "chats",
+            self.visible.len(),
+            cx.processor(|this, range: Range<usize>, _, cx| {
+                range.map(|ix| this.render_chat(this.visible[ix], cx)).collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(&self.chat_scroll)
+        .size_full();
+
+        div()
+            .w(px(300.))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .bg(cx.theme().sidebar)
+            .border_r_1()
+            .border_color(cx.theme().sidebar_border)
+            .child(
+                div()
+                    .p_3()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div().flex_1().child(
+                            Input::new(&self.search)
+                                .cleanable(true)
+                                .prefix(Icon::new(IconName::Search).small()),
+                        ),
+                    )
+                    .child(
+                        Button::new("sign-out")
+                            .ghost()
+                            .icon(Icon::new(IconName::LogOut))
+                            .tooltip("Remove the session from this computer")
+                            .on_click(cx.listener(|this, _, _, cx| this.sign_out(None, cx))),
+                    ),
+            )
+            .children(self.offline.clone().map(|e| div().px_3().pb_2().child(error_text(e, cx))))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(rows)
+                    .vertical_scrollbar(&self.chat_scroll),
+            )
+    }
+
+    fn render_chat(&self, ix: usize, cx: &mut Context<Self>) -> Stateful<Div> {
+        let chat = &self.chats[ix];
+        let theme = cx.theme();
+        let unread = chat.unread;
+        let selected = self.selected == Some(chat.id);
+        let preview = chat.preview.as_ref().map(|text| text.replace('\n', " "));
+        let id = chat.id;
+
+        div()
+            .id(("chat", id as u64))
+            .h(CHAT_ROW)
+            .w_full()
+            .px_3()
+            .flex()
+            .items_center()
+            .gap_3()
+            .cursor_pointer()
+            .when(selected, |row| row.bg(theme.sidebar_accent))
+            .when(!selected, |row| row.hover(|row| row.bg(theme.list_hover)))
+            .on_click(cx.listener(move |this, _, window, cx| this.select(id, window, cx)))
+            .child(avatar(chat).with_size(px(44.)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .when(unread, |text| text.font_weight(FontWeight::BOLD))
+                    .child(div().truncate().child(chat.title.clone()))
+                    .children(preview.map(|preview| {
+                        div()
+                            .text_sm()
+                            .truncate()
+                            .when(!unread, |text| text.text_color(theme.muted_foreground))
+                            .child(preview)
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_end()
+                    .gap_1()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .children(short_time(chat.active_ms))
+                    .when(unread, |side| {
+                        side.child(div().size(px(10.)).rounded_full().bg(rgb(OWN_BUBBLE)))
+                    }),
+            )
+    }
+
+    fn render_thread(&self, cx: &mut Context<Self>) -> Div {
+        let pane = div().flex_1().min_w_0().flex().flex_col();
+        let Some((chat, thread)) = self
+            .selected_chat()
+            .and_then(|chat| Some((chat, self.threads.get(&chat.id)?)))
+        else {
+            return pane
+                .items_center()
+                .justify_center()
+                .text_color(cx.theme().muted_foreground)
+                .child("Pick a chat");
+        };
+        let theme = cx.theme();
+        let id = chat.id;
+        let is_group = chat.is_group;
+        let empty = self.composer.read(cx).value().trim().is_empty();
+        let can_write = self.can_write(chat);
+
+        let messages = list(
+            thread.list.clone(),
+            cx.processor(move |this, ix: usize, _, cx| {
+                match this.threads.get(&id).filter(|thread| ix < thread.messages.len()) {
+                    Some(thread) => render_message(&thread.messages, ix, is_group, cx),
+                    None => Empty.into_any_element(),
+                }
+            }),
+        )
+        .size_full();
+
+        pane.child(
+            div()
+                .flex_none()
+                .h(px(56.))
+                .px_4()
+                .flex()
+                .items_center()
+                .gap_3()
+                .border_b_1()
+                .border_color(theme.border)
+                .child(avatar(chat).with_size(px(34.)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(chat.title.clone()),
+                )
+                .when(thread.loading, |header| {
+                    header.child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child("Loading…"),
+                    )
+                }),
+        )
+        .when(chat.encrypted && (!can_write || self.backup.is_none() || self.stale_keys), |pane| {
+            let locked = self.backup.is_none() || self.stale_keys;
+            let supported = self.store.peer(id).is_some();
+            pane.child(
+                div()
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_2()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(match (supported, locked) {
+                        (false, _) => "RustMess cannot read this encrypted chat yet.",
+                        (_, true) => "This chat is end-to-end encrypted. Unlock it with your Messenger PIN.",
+                        _ => {
+                            "To write in encrypted chats, RustMess has to join your account as a new \
+                             device. The people you write to may see a notice about it."
+                        }
+                    })
+                    .when(supported && locked, |notice| {
+                        notice.child(
+                            Button::new("unlock")
+                                .primary()
+                                .label(if self.busy { "Waiting for the PIN…" } else { "Enter PIN" })
+                                .disabled(self.busy)
+                                .on_click(cx.listener(|this, _, _, cx| this.unlock(cx))),
+                        )
+                    })
+                    .when(supported && !locked, |notice| {
+                        notice.child(
+                            Button::new("enable-writing")
+                                .primary()
+                                .label(if self.busy { "Adding the device…" } else { "Turn on writing" })
+                                .disabled(self.busy)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_outbox(true, window, cx)
+                                })),
+                        )
+                    }),
+            )
+        })
+        .child(
+            div()
+                .image_cache(retain_all(SharedString::from(format!("images-{}", chat.id))))
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .pb_3()
+                .child(messages)
+                .vertical_scrollbar(&thread.list),
+        )
+        .child(
+            div()
+                .flex_none()
+                .p_3()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .border_t_1()
+                .border_color(theme.border)
+                .children(self.error.clone().map(|e| error_text(e, cx)))
+                .child(
+                    div()
+                        .flex()
+                        .items_end()
+                        .gap_2()
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Textarea::new(&self.composer).disabled(!can_write),
+                            ),
+                        )
+                        .child(
+                            Button::new("send")
+                                .primary()
+                                .icon(Icon::new(IconName::SendHorizontal))
+                                .tooltip("Send (Enter)")
+                                .disabled(empty || !can_write)
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.send(window, cx)),
+                                ),
+                        ),
+                ),
+        )
+    }
+}
+
+impl Render for RustMess {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let body = if self.connection.is_some() {
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .child(self.render_sidebar(cx))
+                .child(self.render_thread(cx))
+        } else {
+            self.render_sign_in(cx)
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .child(TitleBar::new().child(div().text_sm().child("RustMess")))
+            .child(body)
+    }
+}
+
+fn avatar(chat: &Chat) -> Avatar {
+    let avatar = Avatar::new().name(chat.title.clone());
+    match &chat.image_url {
+        Some(url) => avatar.src(url.clone()),
+        None => avatar,
+    }
+}
+
+fn error_text(message: SharedString, cx: &App) -> Div {
+    div().text_sm().text_color(cx.theme().danger).child(message)
+}
+
+fn short_time(time_ms: i64) -> Option<String> {
+    let time = DateTime::from_timestamp_millis(time_ms)?.with_timezone(&Local);
+    let format = if time.date_naive() == Local::now().date_naive() { "%H:%M" } else { "%-d %b" };
+    Some(time.format(format).to_string())
+}
+
+fn open_link(url: &str, cx: &App) {
+    if url.starts_with("https://") || url.starts_with("http://") {
+        cx.open_url(url);
+    }
+}
+
+fn render_message(messages: &[Message], ix: usize, is_group: bool, cx: &App) -> AnyElement {
+    let message = &messages[ix];
+    let theme = cx.theme();
+    let previous = ix.checked_sub(1).map(|ix| &messages[ix]);
+    let time = message.timestamp.with_timezone(&Local);
+    let new_day = previous
+        .is_none_or(|p| p.timestamp.with_timezone(&Local).date_naive() != time.date_naive());
+    let new_sender = new_day || previous.is_none_or(|p| p.sender_id != message.sender_id);
+
+    let row = div()
+        .w_full()
+        .px_4()
+        .pt(if new_sender { px(10.) } else { px(2.) })
+        .flex()
+        .flex_col()
+        .when(new_day, |row| {
+            row.child(
+                div()
+                    .py_2()
+                    .text_center()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(time.format("%-d %B %Y").to_string()),
+            )
+        });
+
+    if message.is_event {
+        return row
+            .child(
+                div()
+                    .text_center()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .children(message.text.clone()),
+            )
+            .into_any_element();
+    }
+
+    let own = message.is_sender;
+    let sender = message
+        .sender
+        .clone()
+        .filter(|_| is_group && !own && new_sender);
+    let text = message.text.clone().filter(|text| !text.is_empty() && !message.is_deleted);
+    let muted = if own { rgb(0xffffff).into() } else { theme.muted_foreground };
+    let reactions: String = message.reactions.values().map(String::as_str).collect();
+
+    let bubble = div()
+        .id(SharedString::from(message.id.clone()))
+        .max_w(relative(0.72))
+        .px_3()
+        .py_2()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .rounded(px(16.))
+        .when(own, |bubble| bubble.bg(rgb(OWN_BUBBLE)).text_color(rgb(0xffffff)))
+        .when(!own, |bubble| bubble.bg(theme.secondary).text_color(theme.secondary_foreground))
+        .when(message.delivery == Delivery::Sending, |bubble| bubble.opacity(0.6))
+        .children(message.quoted.as_ref().map(|quoted| {
+            div()
+                .pl_2()
+                .border_l_2()
+                .border_color(muted)
+                .text_sm()
+                .text_color(muted)
+                .line_clamp(2)
+                .child(quoted.clone())
+        }))
+        .when(message.is_deleted, |bubble| {
+            bubble.child(div().italic().text_color(muted).child("Message unsent"))
+        })
+        .children(text.clone().map(|text| render_text(&message.id, text)))
+        .children(
+            message.attachments.iter().enumerate().map(|(ix, file)| render_attachment(ix, file)),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(muted)
+                .child(format!("{} {reactions}", time.format("%H:%M")).trim_end().to_owned()),
+        );
+
+    let bubble = match text {
+        Some(text) => bubble
+            .context_menu(move |menu, _, _| {
+                let text = text.to_string();
+                menu.item(PopupMenuItem::new("Copy").on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                }))
+            })
+            .into_any_element(),
+        None => bubble.into_any_element(),
+    };
+
+    row.children(sender.map(|name| {
+        div().px_3().pb_1().text_xs().text_color(theme.muted_foreground).child(name)
+    }))
+    .child(div().w_full().flex().when(own, |line| line.justify_end()).child(bubble))
+    .into_any_element()
+}
+
+fn render_text(id: &str, text: SharedString) -> AnyElement {
+    let ranges = sync::links(&text);
+    if ranges.is_empty() {
+        return div().child(text).into_any_element();
+    }
+    let underline = HighlightStyle {
+        underline: Some(UnderlineStyle { thickness: px(1.), ..Default::default() }),
+        ..Default::default()
+    };
+    let urls: Vec<String> = ranges.iter().map(|range| text[range.clone()].to_owned()).collect();
+    let styled =
+        StyledText::new(text).with_highlights(ranges.iter().map(|r| (r.clone(), underline)));
+    InteractiveText::new(SharedString::from(format!("text-{id}")), styled)
+        .on_click(ranges, move |ix, _, cx| open_link(&urls[ix], cx))
+        .into_any_element()
+}
+
+fn render_attachment(ix: usize, file: &Attachment) -> AnyElement {
+    let label = file.filename.clone().unwrap_or_else(|| {
+        match file.kind {
+            Kind::Image => "Photo",
+            Kind::Video => "Video",
+            Kind::Audio => "Voice message",
+            Kind::Link => "Shared content",
+            Kind::File => "File",
+        }
+        .into()
+    });
+    let Some(url) = file.url.clone() else {
+        let text = format!("{label} (open in Messenger)");
+        return div().text_sm().italic().child(text).into_any_element();
+    };
+    let open = {
+        let url = url.clone();
+        move |_: &ClickEvent, _: &mut Window, cx: &mut App| open_link(&url, cx)
+    };
+
+    if file.kind == Kind::Image {
+        let (width, height) = file
+            .size
+            .filter(|(width, height)| *width > 0. && *height > 0.)
+            .unwrap_or((IMAGE_MAX, IMAGE_MAX));
+        let scale = (IMAGE_MAX / width.max(height)).min(1.);
+        return img(url)
+            .id(("image", ix))
+            .w(px(width * scale))
+            .h(px(height * scale))
+            .max_w_full()
+            .rounded(px(10.))
+            .object_fit(ObjectFit::Contain)
+            .cursor_pointer()
+            .with_fallback(|| div().text_sm().child("Could not load the photo").into_any_element())
+            .on_click(open)
+            .into_any_element();
+    }
+
+    div()
+        .id(("file", ix))
+        .flex()
+        .items_center()
+        .gap_2()
+        .cursor_pointer()
+        .child(Icon::new(IconName::Paperclip).small())
+        .child(div().underline().child(label))
+        .on_click(open)
+        .into_any_element()
+}
